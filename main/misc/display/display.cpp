@@ -150,9 +150,9 @@ static void check_log_start() {
 // Loading screen functions
 void display_set_loading_progress(int progress, const char* text) {
     if (!loading_mtx) return;
-    
+
     ESP_LOGI("LoadingScreen", "Setting progress: %d%% - %s", progress, text ? text : "null");
-    
+
     if (xSemaphoreTake(loading_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
         loading_progress = std::min(100, std::max(0, progress));
         if (text) {
@@ -165,9 +165,9 @@ void display_set_loading_progress(int progress, const char* text) {
 
 void display_show_loading_screen() {
     if (!loading_mtx) return;
-    
+
     ESP_LOGI("LoadingScreen", "Showing loading screen");
-    
+
     if (xSemaphoreTake(loading_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
         loading_screen_active = true;
         loading_progress = 0;
@@ -178,7 +178,7 @@ void display_show_loading_screen() {
 
 void display_hide_loading_screen() {
     if (!loading_mtx || !display_on) return;
-    
+
     if (xSemaphoreTake(loading_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
         loading_screen_active = false;
         xSemaphoreGive(loading_mtx);
@@ -187,46 +187,46 @@ void display_hide_loading_screen() {
 
 static void draw_loading_screen(bool is_large_display = false) {
     if (!loading_screen_active) return;
-    
+
     xSemaphoreTake(loading_mtx, portMAX_DELAY);
     int progress = loading_progress;
     char text[32];
     strncpy(text, loading_text, sizeof(text));
     text[sizeof(text) - 1] = '\0';
     xSemaphoreGive(loading_mtx);
-    
+
     ESP_LOGI("LoadingScreen", "Drawing: %d%% - %s", progress, text);
-    
+
     xSemaphoreTake(display_mtx, portMAX_DELAY);
     u8g2_ClearBuffer(&u8g2);
-    
+
     if (is_large_display) {
         // 128x64 display
         // Show logo at top
         u8g2_DrawXBM(&u8g2, 32, 4, 64, 26, logo_64_26);
-        
+
         // Loading text (smaller font, moved down a bit)
         u8g2_SetFont(&u8g2, u8g2_font_5x7_tf);  // Smaller font
         u8g2_SetFontRefHeightText(&u8g2);
         u8g2_SetFontPosTop(&u8g2);
         int text_width = u8g2_GetStrWidth(&u8g2, text);
         u8g2_DrawStr(&u8g2, (128 - text_width) / 2, 35, text);  // Moved down from 32 to 35
-        
+
         // Progress bar (centered better)
-        int bar_width = 80;  
+        int bar_width = 80;
         int bar_height = 8;
         int bar_x = 10;
         int bar_y = 48;  // Moved down from 45 to 48
-        
+
         // Progress bar border
         u8g2_DrawFrame(&u8g2, bar_x - 1, bar_y - 1, bar_width + 2, bar_height + 2);
-        
+
         // Progress bar fill
         int fill_width = (progress * bar_width) / 100;
         if (fill_width > 0) {
             u8g2_DrawBox(&u8g2, bar_x, bar_y, fill_width, bar_height);
         }
-        
+
         // Progress percentage (smaller font, to the right of progress bar)
         char progress_str[8];
         snprintf(progress_str, sizeof(progress_str), "%d%%", progress);
@@ -234,27 +234,27 @@ static void draw_loading_screen(bool is_large_display = false) {
         u8g2_SetFontRefHeightText(&u8g2);
         u8g2_SetFontPosTop(&u8g2);
         u8g2_DrawStr(&u8g2, bar_x + bar_width + 5, bar_y + 1, progress_str);  // Slightly offset vertically
-        
+
     } else {
         // 64x32 display
         // Show smaller logo
         u8g2_DrawXBM(&u8g2, 0, 0, 64, 26, logo_64_26);
-        
+
         // Progress bar
         int bar_width = 60;
         int bar_height = 4;
         int bar_x = 2;
         int bar_y = 27;
-        
+
         // Progress bar border
         u8g2_DrawFrame(&u8g2, bar_x - 1, bar_y - 1, bar_width + 2, bar_height + 2);
-        
+
         // Progress bar fill
         int fill_width = (progress * bar_width) / 100;
         if (fill_width > 0) {
             u8g2_DrawBox(&u8g2, bar_x, bar_y, fill_width, bar_height);
         }
-        
+
         // Progress percentage (small font) - place it at the end of the progress bar
         char progress_str[8];
         snprintf(progress_str, sizeof(progress_str), "%d%%", progress);
@@ -263,7 +263,7 @@ static void draw_loading_screen(bool is_large_display = false) {
         u8g2_SetFontPosTop(&u8g2);
         u8g2_DrawStr(&u8g2, 62 - u8g2_GetStrWidth(&u8g2, progress_str), 26, progress_str);
     }
-    
+
     u8g2_SendBuffer(&u8g2);
     xSemaphoreGive(display_mtx);
 }
@@ -271,6 +271,8 @@ static void draw_loading_screen(bool is_large_display = false) {
 static void draw_status_info(bool is_large_display = false) {
     static int total_time_s = 0;
     static std::string fname = "IDLE";
+    static std::string last_fname = "";  // Track last recorded file name
+    static bool was_busy = false;        // Track previous busy state
 
     if (xSemaphoreTake(gctx.logger_control.mutex, portMAX_DELAY)) {
         if (gctx.logger_control.busy && gctx.logger_control.file_name) {
@@ -278,7 +280,17 @@ static void draw_status_info(bool is_large_display = false) {
                 (uint64_t)gctx.gyro_ring->GetInterval() / 1000000ULL;
             std::string full_fname = std::string(gctx.logger_control.file_name).substr(10);
             fname = full_fname.substr(1, 7);
+
+            // When starting to record, save the filename
+            if (!was_busy) {
+                last_fname = fname;
+                was_busy = true;
+            }
         } else if (!gctx.logger_control.busy) {
+            // When stopping recording, keep the last filename for display
+            if (was_busy) {
+                was_busy = false;
+            }
             fname = "IDLE";
         }
         xSemaphoreGive(gctx.logger_control.mutex);
@@ -302,9 +314,27 @@ static void draw_status_info(bool is_large_display = false) {
         if (gctx.logger_control.busy) {
             u8g2_DrawBox(&u8g2, 0, 0, 128, 13);
             u8g2_SetDrawColor(&u8g2, 0);
+            u8g2_DrawStr(&u8g2, 0, 0, fname.c_str());
+        } else {
+            // When idle, show "IDLE" and last filename on the same line
+            u8g2_DrawStr(&u8g2, 0, 0, fname.c_str()); // "IDLE"
+
+            // Show last file name on the right side in smaller font
+            if (!last_fname.empty()) {
+                u8g2_SetFont(&u8g2, u8g2_font_5x7_tf);  // Smaller font for last file
+                u8g2_SetFontRefHeightText(&u8g2);
+                u8g2_SetFontPosTop(&u8g2);
+                std::string last_text = "Last:" + last_fname;
+                int text_width = u8g2_GetStrWidth(&u8g2, last_text.c_str());
+                u8g2_DrawStr(&u8g2, 100 - text_width, 4, last_text.c_str()); // Right-aligned, slightly down
+
+                // Reset font for WiFi indicator
+                u8g2_SetFont(&u8g2, u8g2_font_9x15_tf);
+                u8g2_SetFontRefHeightText(&u8g2);
+                u8g2_SetFontPosTop(&u8g2);
+            }
         }
 
-        u8g2_DrawStr(&u8g2, 0, 0, fname.c_str());
         u8g2_DrawStr(&u8g2, 118, 0, gctx.wifi_active ? "!" : " ");
 
         if (gctx.logger_control.busy) {
@@ -314,7 +344,7 @@ static void draw_status_info(bool is_large_display = false) {
         u8g2_DrawLine(&u8g2, 0, 13, 127, 13);
         u8g2_DrawLine(&u8g2, 0, 15, 127, 15);
 
-        // Time and storage info
+        // Time and storage info (back to original position)
         char time_buf[18];
         snprintf(time_buf, 18, "R:%02d:%02d:%02d",
             total_time_s / 3600, (total_time_s / 60) % 60, total_time_s % 60);
@@ -330,7 +360,20 @@ static void draw_status_info(bool is_large_display = false) {
         u8g2_SetFont(&u8g2, u8g2_font_9x15_tf);
         u8g2_SetFontRefHeightText(&u8g2);
         u8g2_SetFontPosTop(&u8g2);
-        u8g2_DrawStr(&u8g2, 0, 0, fname.c_str());
+
+        if (!gctx.logger_control.busy && !last_fname.empty()) {
+            // Show "IDLE" on left and last file on right in same line
+            u8g2_DrawStr(&u8g2, 0, 0, fname.c_str()); // "IDLE"
+
+            u8g2_SetFont(&u8g2, u8g2_font_4x6_tf);  // Very small font for 64x32
+            u8g2_SetFontRefHeightText(&u8g2);
+            u8g2_SetFontPosTop(&u8g2);
+            std::string last_text = "L:" + last_fname;
+            int text_width = u8g2_GetStrWidth(&u8g2, last_text.c_str());
+            u8g2_DrawStr(&u8g2, 64 - text_width, 2, last_text.c_str()); // Right-aligned
+        } else {
+            u8g2_DrawStr(&u8g2, 0, 0, fname.c_str());
+        }
 
         char info_buf[32];
         snprintf(info_buf, 32, "%02d:%02d %s%c",
@@ -640,7 +683,7 @@ void display_setup() {
 void display_task(void* params) {
     int display_type = gctx.settings_manager->Get("display_type");
     ESP_LOGI("Display", "Display type: %d", display_type);
-    
+
     bool is_large_display = false;
 
     // Show loading screen immediately, even before display initialization
@@ -683,7 +726,7 @@ void display_task(void* params) {
 
     // Display is now initialized, start showing loading progress immediately
     ESP_LOGI("Display", "Display initialized, starting loading screen loop");
-    
+
     // Keep showing loading screen until it's explicitly hidden
     while (loading_screen_active) {
         if (display_on) {  // Only draw if display is ready
