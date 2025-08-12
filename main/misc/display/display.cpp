@@ -85,6 +85,12 @@ static bool display_on = false;
 static u8g2_t u8g2;
 static SemaphoreHandle_t display_mtx;
 
+// Loading screen state
+static bool loading_screen_active = false;
+static int loading_progress = 0;
+static char loading_text[32] = "Initializing...";
+static SemaphoreHandle_t loading_mtx;
+
 // Button event callbacks - consolidated all button handling here
 static void button_main_short_cb(void* arg, void* usr_data) {
     // Short press: only toggle logging when NOT in menu
@@ -139,6 +145,127 @@ static void check_log_start() {
         u8g2_SendF(&u8g2, "c", 0xa6);
         prev_busy = gctx.logger_control.busy;
     }
+}
+
+// Loading screen functions
+void display_set_loading_progress(int progress, const char* text) {
+    if (!loading_mtx) return;
+    
+    ESP_LOGI("LoadingScreen", "Setting progress: %d%% - %s", progress, text ? text : "null");
+    
+    if (xSemaphoreTake(loading_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        loading_progress = std::min(100, std::max(0, progress));
+        if (text) {
+            strncpy(loading_text, text, sizeof(loading_text) - 1);
+            loading_text[sizeof(loading_text) - 1] = '\0';
+        }
+        xSemaphoreGive(loading_mtx);
+    }
+}
+
+void display_show_loading_screen() {
+    if (!loading_mtx) return;
+    
+    ESP_LOGI("LoadingScreen", "Showing loading screen");
+    
+    if (xSemaphoreTake(loading_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        loading_screen_active = true;
+        loading_progress = 0;
+        strcpy(loading_text, "Initializing...");
+        xSemaphoreGive(loading_mtx);
+    }
+}
+
+void display_hide_loading_screen() {
+    if (!loading_mtx || !display_on) return;
+    
+    if (xSemaphoreTake(loading_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        loading_screen_active = false;
+        xSemaphoreGive(loading_mtx);
+    }
+}
+
+static void draw_loading_screen(bool is_large_display = false) {
+    if (!loading_screen_active) return;
+    
+    xSemaphoreTake(loading_mtx, portMAX_DELAY);
+    int progress = loading_progress;
+    char text[32];
+    strncpy(text, loading_text, sizeof(text));
+    text[sizeof(text) - 1] = '\0';
+    xSemaphoreGive(loading_mtx);
+    
+    ESP_LOGI("LoadingScreen", "Drawing: %d%% - %s", progress, text);
+    
+    xSemaphoreTake(display_mtx, portMAX_DELAY);
+    u8g2_ClearBuffer(&u8g2);
+    
+    if (is_large_display) {
+        // 128x64 display
+        // Show logo at top
+        u8g2_DrawXBM(&u8g2, 32, 4, 64, 26, logo_64_26);
+        
+        // Loading text (smaller font, moved down a bit)
+        u8g2_SetFont(&u8g2, u8g2_font_5x7_tf);  // Smaller font
+        u8g2_SetFontRefHeightText(&u8g2);
+        u8g2_SetFontPosTop(&u8g2);
+        int text_width = u8g2_GetStrWidth(&u8g2, text);
+        u8g2_DrawStr(&u8g2, (128 - text_width) / 2, 35, text);  // Moved down from 32 to 35
+        
+        // Progress bar (centered better)
+        int bar_width = 80;  
+        int bar_height = 8;
+        int bar_x = 10;
+        int bar_y = 48;  // Moved down from 45 to 48
+        
+        // Progress bar border
+        u8g2_DrawFrame(&u8g2, bar_x - 1, bar_y - 1, bar_width + 2, bar_height + 2);
+        
+        // Progress bar fill
+        int fill_width = (progress * bar_width) / 100;
+        if (fill_width > 0) {
+            u8g2_DrawBox(&u8g2, bar_x, bar_y, fill_width, bar_height);
+        }
+        
+        // Progress percentage (smaller font, to the right of progress bar)
+        char progress_str[8];
+        snprintf(progress_str, sizeof(progress_str), "%d%%", progress);
+        u8g2_SetFont(&u8g2, u8g2_font_5x7_tf);  // Smaller font to match text
+        u8g2_SetFontRefHeightText(&u8g2);
+        u8g2_SetFontPosTop(&u8g2);
+        u8g2_DrawStr(&u8g2, bar_x + bar_width + 5, bar_y + 1, progress_str);  // Slightly offset vertically
+        
+    } else {
+        // 64x32 display
+        // Show smaller logo
+        u8g2_DrawXBM(&u8g2, 0, 0, 64, 26, logo_64_26);
+        
+        // Progress bar
+        int bar_width = 60;
+        int bar_height = 4;
+        int bar_x = 2;
+        int bar_y = 27;
+        
+        // Progress bar border
+        u8g2_DrawFrame(&u8g2, bar_x - 1, bar_y - 1, bar_width + 2, bar_height + 2);
+        
+        // Progress bar fill
+        int fill_width = (progress * bar_width) / 100;
+        if (fill_width > 0) {
+            u8g2_DrawBox(&u8g2, bar_x, bar_y, fill_width, bar_height);
+        }
+        
+        // Progress percentage (small font) - place it at the end of the progress bar
+        char progress_str[8];
+        snprintf(progress_str, sizeof(progress_str), "%d%%", progress);
+        u8g2_SetFont(&u8g2, u8g2_font_3x5im_tr);
+        u8g2_SetFontRefHeightText(&u8g2);
+        u8g2_SetFontPosTop(&u8g2);
+        u8g2_DrawStr(&u8g2, 62 - u8g2_GetStrWidth(&u8g2, progress_str), 26, progress_str);
+    }
+    
+    u8g2_SendBuffer(&u8g2);
+    xSemaphoreGive(display_mtx);
 }
 
 static void draw_status_info(bool is_large_display = false) {
@@ -313,6 +440,13 @@ void work_64x32() {
     while (true) {
         check_log_start();
 
+        // Check if loading screen should be shown
+        if (loading_screen_active) {
+            draw_loading_screen(false);
+            vTaskDelay(100 / portTICK_PERIOD_MS);
+            continue;
+        }
+
         // Handle menu display
         if (g_menu_system && g_menu_system->is_in_menu()) {
             xSemaphoreTake(display_mtx, portMAX_DELAY);
@@ -357,6 +491,13 @@ void work_128x64() {
 
     while (true) {
         check_log_start();
+
+        // Check if loading screen should be shown
+        if (loading_screen_active) {
+            draw_loading_screen(true);
+            vTaskDelay(100 / portTICK_PERIOD_MS);
+            continue;
+        }
 
         // Handle menu display
         if (g_menu_system && g_menu_system->is_in_menu()) {
@@ -493,19 +634,17 @@ void button_task(void* params) {
 
 void display_setup() {
     display_mtx = xSemaphoreCreateMutex();
+    loading_mtx = xSemaphoreCreateMutex();
 }
 
 void display_task(void* params) {
     int display_type = gctx.settings_manager->Get("display_type");
     ESP_LOGI("Display", "Display type: %d", display_type);
+    
+    bool is_large_display = false;
 
-    if (!g_menu_system) {
-        g_menu_system = new MenuSystem(&u8g2);
-        if (g_menu_system) {
-            g_menu_system->init();
-        }
-    }
-    xTaskCreate(button_task, "button-task", 4096, nullptr, 5, nullptr);
+    // Show loading screen immediately, even before display initialization
+    display_show_loading_screen();
 
     switch (display_type) {
     case 0:
@@ -518,7 +657,7 @@ void display_task(void* params) {
         u8g2_InitDisplay(&u8g2);
         u8g2_SetPowerSave(&u8g2, 0);
         display_on = true;
-        work_64x32();
+        is_large_display = false;
         break;
 
     case 2: // ESP32-C3-0.42LCD (72x40)
@@ -527,7 +666,7 @@ void display_task(void* params) {
         u8g2_InitDisplay(&u8g2);
         u8g2_SetPowerSave(&u8g2, 0);
         display_on = true;
-        work_64x32(); // Use same layout as 64x32
+        is_large_display = false;
         break;
 
     case 3: // SH1106 128x64
@@ -536,8 +675,39 @@ void display_task(void* params) {
         u8g2_InitDisplay(&u8g2);
         u8g2_SetPowerSave(&u8g2, 0);
         display_on = true;
-        work_128x64();
+        is_large_display = true;
         break;
+    }
+
+    if (display_type == 0) return;
+
+    // Display is now initialized, start showing loading progress immediately
+    ESP_LOGI("Display", "Display initialized, starting loading screen loop");
+    
+    // Keep showing loading screen until it's explicitly hidden
+    while (loading_screen_active) {
+        if (display_on) {  // Only draw if display is ready
+            draw_loading_screen(is_large_display);
+        }
+        vTaskDelay(50 / portTICK_PERIOD_MS);  // Faster updates for smoother progress
+    }
+
+    // Initialize menu system after loading is complete
+    if (!g_menu_system) {
+        g_menu_system = new MenuSystem(&u8g2);
+        if (g_menu_system) {
+            g_menu_system->init();
+        }
+    }
+
+    // Initialize button task
+    xTaskCreate(button_task, "button-task", 4096, nullptr, 5, nullptr);
+
+    // Start display work loops based on display type
+    if (is_large_display) {
+        work_128x64();
+    } else {
+        work_64x32();
     }
 }
 
