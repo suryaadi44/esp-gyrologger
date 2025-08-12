@@ -28,7 +28,7 @@ extern "C" {
 
 #include "global_context.hpp"
 #include "bus/aux_i2c.hpp"
-#include "display.hpp"
+#include "misc/display/display.hpp"
 
 static const char *TAG = "main";
 

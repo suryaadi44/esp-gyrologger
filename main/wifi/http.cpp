@@ -21,7 +21,7 @@ extern "C" {
 #include "compression/lib/compression.hpp"
 #include "storage/settings.hpp"
 #include "storage/storage_fat.hpp"
-#include "display.hpp"
+#include "misc/display/display.hpp"
 
 #include <string>
 
