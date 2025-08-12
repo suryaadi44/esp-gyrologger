@@ -101,7 +101,7 @@ static void button_main_short_cb(void* arg, void* usr_data) {
         // Not in menu: toggle logging
         gctx.logger_control.active = !gctx.logger_control.active;
 
-        if (gctx.settings_manager->Get("wifi_stop_act") > 0.5) {
+        if (gctx.settings_manager->Get("wifi_stop_act") > 0.5 && gctx.settings_manager->Get("wifi_enable") > 0.5) {
             if (gctx.logger_control.active) {
                 wifi_stop();
             } else {
