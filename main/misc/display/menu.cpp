@@ -260,7 +260,7 @@ void MenuSystem::draw_menu_items(const std::vector<MenuItem>& items, int selecte
     // Draw menu items
     for (int i = 0; i < max_visible_items && (i + scroll_offset) < static_cast<int>(items.size()); i++) {
         int item_index = i + scroll_offset;
-        int y_pos = 12 + i * font_height;
+        int y_pos = 13 + i * font_height; 
         
         if (item_index == selected_index) {
             u8g2_DrawBox(u8g2, 0, y_pos - 1, u8g2_GetDisplayWidth(u8g2), font_height);
@@ -297,12 +297,12 @@ void MenuSystem::draw_menu_items(const std::vector<MenuItem>& items, int selecte
     
     // Draw scroll indicator if needed
     if (items.size() > max_visible_items) {
-        int scroll_bar_height = display_height - 12;
+        int scroll_bar_height = display_height - 13; 
         int scroll_thumb_height = std::max(4, scroll_bar_height * max_visible_items / static_cast<int>(items.size()));
-        int scroll_thumb_pos = 12 + (scroll_bar_height - scroll_thumb_height) * scroll_offset / 
+        int scroll_thumb_pos = 13 + (scroll_bar_height - scroll_thumb_height) * scroll_offset / 
                                std::max(1, static_cast<int>(items.size()) - max_visible_items);
         
-        u8g2_DrawLine(u8g2, u8g2_GetDisplayWidth(u8g2) - 2, 12, 
+        u8g2_DrawLine(u8g2, u8g2_GetDisplayWidth(u8g2) - 2, 13, 
                       u8g2_GetDisplayWidth(u8g2) - 2, display_height - 1);
         u8g2_DrawBox(u8g2, u8g2_GetDisplayWidth(u8g2) - 3, scroll_thumb_pos, 2, scroll_thumb_height);
     }
@@ -339,9 +339,11 @@ void MenuSystem::draw_setting_editor(const MenuItem& item) {
         snprintf(step_str, sizeof(step_str), "Step: %.3f", item.step);
         u8g2_DrawStr(u8g2, 2, 35, step_str);
         
-        // Draw instructions
-        u8g2_DrawStr(u8g2, 2, 50, "Up/Down: Change");
-        u8g2_DrawStr(u8g2, 2, 58, "Select: Confirm");
+        // Draw instructions with smaller font
+        u8g2_SetFont(u8g2, u8g2_font_4x6_tr);  // Smaller font for instructions
+        u8g2_DrawStr(u8g2, 2, 48, "Up/Down: Change");
+        u8g2_DrawStr(u8g2, 2, 56, "Select: Confirm");
+        u8g2_SetFont(u8g2, u8g2_font_6x10_tr);  // Restore normal font
         
     } else if (item.type == MenuItemType::SETTING_STRING) {
         // Use a static buffer to avoid large string operations on stack
@@ -354,8 +356,10 @@ void MenuSystem::draw_setting_editor(const MenuItem& item) {
         u8g2_DrawStr(u8g2, 2, 15, "Value:");
         u8g2_DrawStr(u8g2, 2, 25, current_value_buffer);
         
-        // Draw instructions
-        u8g2_DrawStr(u8g2, 2, 45, "Edit not impl.");
-        u8g2_DrawStr(u8g2, 2, 53, "Select: Confirm");
+        // Draw instructions with smaller font
+        u8g2_SetFont(u8g2, u8g2_font_4x6_tr);  // Smaller font for instructions
+        u8g2_DrawStr(u8g2, 2, 40, "Edit not impl.");
+        u8g2_DrawStr(u8g2, 2, 48, "Select: Confirm");
+        u8g2_SetFont(u8g2, u8g2_font_6x10_tr);  // Restore normal font
     }
 }
