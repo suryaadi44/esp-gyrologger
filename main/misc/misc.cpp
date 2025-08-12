@@ -3,6 +3,7 @@
 #include "global_context.hpp"
 #include "storage/settings.hpp"
 #include "wifi/wifi.hpp"
+#include "misc/display/menu.hpp"
 
 extern "C" {
 #include <hal/gpio_types.h>
@@ -22,9 +23,16 @@ static gpio_num_t led_gpio{};
 static gpio_num_t btn_gpio{};
 
 // Button event callback functions
-static void button_single_click_cb(void *arg, void *usr_data) {
-    gctx.logger_control.active = !gctx.logger_control.active;
+static void button_single_click_cb(void* arg, void* usr_data) {
+    // If menu is active, handle menu selection
+    if (g_menu_system && g_menu_system->is_in_menu()) {
+        g_menu_system->handle_select();
+        return;
+    }
     
+    // Otherwise handle logging control
+    gctx.logger_control.active = !gctx.logger_control.active;
+
     if (gctx.settings_manager->Get("wifi_stop_act") > 0.5) {
         if (gctx.logger_control.active) {
             wifi_stop();
@@ -34,10 +42,23 @@ static void button_single_click_cb(void *arg, void *usr_data) {
     }
 }
 
+static void button_double_click_cb(void* arg, void* usr_data) {
+    // Double click navigates down in menu
+    if (g_menu_system && g_menu_system->is_in_menu()) {
+        g_menu_system->handle_down();
+    }
+}
+
 static void button_long_press_cb(void *arg, void *usr_data) {
-    // 2+ second long press - advance file epoch
-    gctx.settings_manager->Set(
-        "file_epoch", ((int)gctx.settings_manager->Get("file_epoch") + 1) % 676);
+    // If menu is active, go back/exit
+    if (g_menu_system && g_menu_system->is_in_menu()) {
+        g_menu_system->handle_back();
+    } else {
+        // Enter menu mode
+        if (g_menu_system) {
+            g_menu_system->set_menu_mode(true);
+        }
+    }
 }
 
 void led_task(void* params) {
@@ -166,10 +187,10 @@ void button_task(void* params) {
 
     // Configure button using espressif/button component
     button_config_t btn_cfg = {
-        .long_press_time = 3000,    // 3 seconds for long press
+        .long_press_time = 2000,    // 2 seconds for long press (reduced from 3)
         .short_press_time = 50,     // 50ms for short press
     };
-    
+
     button_gpio_config_t gpio_cfg = {
         .gpio_num = btn_gpio,
         .active_level = 0,          // Active low (button pressed = GPIO low)
@@ -196,8 +217,13 @@ void button_task(void* params) {
         ESP_LOGE("button", "Failed to register long press callback: %s", esp_err_to_name(ret));
     }
 
+    ret = iot_button_register_cb(btn_handle, BUTTON_DOUBLE_CLICK, NULL, button_double_click_cb, NULL);
+    if (ret != ESP_OK) {
+        ESP_LOGE("button", "Failed to register double click callback: %s", esp_err_to_name(ret));
+    }
+
     ESP_LOGI("button", "Button task initialized on GPIO %d", btn_gpio);
-    
+
     // The button component handles all the button logic internally
     // This task can now be minimal - just keep the task alive
     while (true) {

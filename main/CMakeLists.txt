@@ -20,6 +20,7 @@ idf_component_register(
         "wifi/cam_control.cpp" 
         "misc/led_strip/led_strip.c"
         "misc/display/display.cpp"
+        "misc/display/menu.cpp"
         "misc/battery.cpp"
     INCLUDE_DIRS "."
     LDFRAGMENTS "linker.lf")

@@ -1,16 +1,20 @@
 #include "display.hpp"
+#include "menu.hpp"
 
 extern "C" {
 #include "u8g2.h"
+#include "u8x8.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "rom/ets_sys.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
+#include "iot_button.h"
+#include "button_gpio.h"
+#include <driver/gpio.h>
 }
 
 #include "bus/aux_i2c.hpp"
-
 #include "filters/gyro_ring.hpp"
 #include "global_context.hpp"
 #include "storage/storage_fat.hpp"
@@ -19,23 +23,23 @@ extern "C" {
 
 #include "icons.hpp"
 
-static uint8_t u8x8_gpio_and_delay_esplog(u8x8_t* u8x8, uint8_t msg, uint8_t arg_int,
-    void* arg_ptr) {
+// U8G2 callback functions
+static uint8_t u8x8_gpio_and_delay_esplog(u8x8_t* u8x8, uint8_t msg, uint8_t arg_int, void* arg_ptr) {
     switch (msg) {
-    case U8X8_MSG_DELAY_NANO:  // delay arg_int * 1 nano second
+    case U8X8_MSG_DELAY_NANO:
         ets_delay_us(arg_int / 1000);
         break;
-    case U8X8_MSG_DELAY_100NANO:  // delay arg_int * 100 nano seconds
+    case U8X8_MSG_DELAY_100NANO:
         ets_delay_us(arg_int / 10);
         break;
-    case U8X8_MSG_DELAY_10MICRO:  // delay arg_int * 10 micro seconds
+    case U8X8_MSG_DELAY_10MICRO:
         ets_delay_us(arg_int * 10);
         break;
-    case U8X8_MSG_DELAY_MILLI:  // delay arg_int * 1 milli second
+    case U8X8_MSG_DELAY_MILLI:
         vTaskDelay(arg_int / portTICK_PERIOD_MS);
         break;
     default:
-        u8x8_SetGPIOResult(u8x8, 1);  // default return value
+        u8x8_SetGPIOResult(u8x8, 1);
         break;
     }
     return 1;
@@ -56,227 +60,100 @@ static uint8_t u8x8_byte_esplog(u8x8_t* u8x8, uint8_t msg, uint8_t arg_int, void
         }
         break;
     case U8X8_MSG_BYTE_INIT:
-        /* add your custom code to init i2c subsystem */
         break;
     case U8X8_MSG_BYTE_SET_DC:
-        /* ignored for i2c */
         break;
     case U8X8_MSG_BYTE_START_TRANSFER:
         buf.len = 0;
         buf.buf[buf.len++] = u8x8_GetI2CAddress(u8x8);
         break;
     case U8X8_MSG_BYTE_END_TRANSFER:
-    {
         if (buf.len) {
             aux_i2c_send_blocking(&buf);
             buf.len = 0;
         }
-    } break;
+        break;
     default:
         return 0;
     }
     return 1;
 }
 
-static bool display_on{};
+// Global display variables
+static bool display_on = false;
 static u8g2_t u8g2;
 static SemaphoreHandle_t display_mtx;
 
-void work_64x32() {
-    u8g2_ClearBuffer(&u8g2);
-    u8g2_DrawXBM(&u8g2, 0, 3, 64, 26, logo_64_26);
-    u8g2_SendBuffer(&u8g2);
-    vTaskDelay(4000 / portTICK_PERIOD_MS);
-
-    auto check_log_start = []() {
-        static bool prev_busy{};
-        if (prev_busy != gctx.logger_control.busy) {
-            u8g2_SendF(&u8g2, "c", 0xa7);
-            vTaskDelay(200 / portTICK_PERIOD_MS);
-            u8g2_SendF(&u8g2, "c", 0xa6);
-            prev_busy = gctx.logger_control.busy;
-        }
-        };
-
-    auto redraw = []() {
-        xSemaphoreTake(display_mtx, portMAX_DELAY);
-        u8g2_ClearBuffer(&u8g2);
-        u8g2_SetFont(&u8g2, u8g2_font_micro_tr);
-        u8g2_SetFontRefHeightText(&u8g2);
-        u8g2_SetFontPosTop(&u8g2);
-
-        static int total_time_s{};
-        static std::string fname{ "-IDLE--" };
-        if (xSemaphoreTake(gctx.logger_control.mutex, portMAX_DELAY)) {
-            if (gctx.logger_control.busy && gctx.logger_control.file_name) {
-                total_time_s = (uint64_t)gctx.logger_control.total_samples_written *
-                    (uint64_t)gctx.gyro_ring->GetInterval() / 1000000ULL;
-                fname = std::string(gctx.logger_control.file_name).substr(10);
-                fname = fname.substr(1, 7);
-            }
-            xSemaphoreGive(gctx.logger_control.mutex);
-        }
-
-        u8g2_SetFont(&u8g2, u8g2_font_9x15_tf);
-        u8g2_SetFontRefHeightText(&u8g2);
-        u8g2_SetFontPosTop(&u8g2);
-        u8g2_DrawStr(&u8g2, 0, 0, fname.c_str());
-
-        auto df_info = get_free_space_kb();
-        char buf[32];
-        if (df_info.first < 10000) {
-            snprintf(buf, 32, "%02d:%02d %.1fM%c", total_time_s / 60, total_time_s % 60,
-                df_info.first / 1e3, gctx.wifi_active ? '!' : ' ');
-        } else {
-            snprintf(buf, 32, "%02d:%02d %.1fG%c", total_time_s / 60, total_time_s % 60,
-                df_info.first / 1e6, gctx.wifi_active ? '!' : ' ');
-        }
-
-        u8g2_SetFont(&u8g2, u8g2_font_mozart_nbp_tr);
-        u8g2_SetFontRefHeightText(&u8g2);
-        u8g2_SetFontPosTop(&u8g2);
-        u8g2_DrawStr(&u8g2, 0, 13, buf);
-        xSemaphoreGive(display_mtx);
-        };
-
-    auto redraw_gyro = []() {
-        xSemaphoreTake(gctx.logger_control.accel_raw_mtx, portMAX_DELAY);
-        int gx = gctx.logger_control.gyro_raw[0] * 10;
-        int gy = gctx.logger_control.gyro_raw[1] * 10;
-        int gz = gctx.logger_control.gyro_raw[2] * 10;
-
-        int ax = gctx.logger_control.accel_raw[0] * 8;
-        int ay = gctx.logger_control.accel_raw[1] * 8;
-        int az = gctx.logger_control.accel_raw[2] * 8;
-        xSemaphoreGive(gctx.logger_control.accel_raw_mtx);
-
-        xSemaphoreTake(display_mtx, portMAX_DELAY);
-        u8g2_SetDrawColor(&u8g2, 0);
-        u8g2_DrawBox(&u8g2, 0, 24, 64, 8);
-        u8g2_SetDrawColor(&u8g2, 1);
-
-        if (gctx.logger_control.busy) {
-            static int pos = 0;
-            for (int i = 0; i <= 64; i += 16) {
-                u8g2_DrawBox(&u8g2, (pos + i) % (64 + 16) - 8, 24, 8, 3);
-            }
-            pos += 4;
-        }
-
-        u8g2_DrawLine(&u8g2, 10, 28, std::min(std::max(10 + gx, 0), 20), 28);
-        u8g2_DrawLine(&u8g2, 10, 28, 10, 31);
-
-        u8g2_DrawLine(&u8g2, 30, 28, std::min(std::max(30 + gy, 20), 40), 28);
-        u8g2_DrawLine(&u8g2, 30, 28, 30, 31);
-
-        u8g2_DrawLine(&u8g2, 50, 28, std::min(std::max(50 + gz, 40), 60), 28);
-        u8g2_DrawLine(&u8g2, 50, 28, 50, 31);
-
-        u8g2_DrawLine(&u8g2, 10, 30, std::min(std::max(10 + ax, 0), 20), 30);
-        u8g2_DrawLine(&u8g2, 10, 30, 10, 31);
-
-        u8g2_DrawLine(&u8g2, 30, 30, std::min(std::max(30 + ay, 20), 40), 30);
-        u8g2_DrawLine(&u8g2, 30, 30, 30, 31);
-
-        u8g2_DrawLine(&u8g2, 50, 30, std::min(std::max(50 + az, 40), 60), 30);
-        u8g2_DrawLine(&u8g2, 50, 30, 50, 31);
-        xSemaphoreGive(display_mtx);
-        };
-
-    uint8_t width_tiles = u8g2_GetBufferTileWidth(&u8g2);
-    uint8_t height_tiles = u8g2_GetBufferTileHeight(&u8g2);
-
-    auto last_redraw = esp_timer_get_time();
-    auto last_full_redraw = esp_timer_get_time();
-
-    while (1) {
-        check_log_start();
-        redraw();
-        redraw_gyro();
-        u8g2_SendBuffer(&u8g2);
-        last_full_redraw = esp_timer_get_time();
-
-        for (int i = 0; i < 10; ++i) {
-            while (esp_timer_get_time() - last_redraw < 100000) {
-                vTaskDelay(10 / portTICK_PERIOD_MS);
-                check_log_start();
-            }
-            check_log_start();
-            redraw_gyro();
-            u8g2_UpdateDisplayArea(&u8g2, 0, 3, 8, 1);
-            last_redraw = esp_timer_get_time();
-            if (last_redraw - last_full_redraw > 900000) {
-                break;
-            }
-        }
+// Button event callbacks for menu navigation
+static void button_up_cb(void *arg, void *usr_data) {
+    if (g_menu_system && g_menu_system->is_in_menu()) {
+        g_menu_system->handle_up();
     }
 }
 
-void work_128x64() {
-    static int total_all_record_s{};
-    static bool last_busy_state;
+static void button_down_cb(void *arg, void *usr_data) {
+    if (g_menu_system && g_menu_system->is_in_menu()) {
+        g_menu_system->handle_down();
+    }
+}
 
-    u8g2_ClearBuffer(&u8g2);
-    // u8g2_DrawXBM(&u8g2, 0, 3, 64, 26, logo_64_26);
-    // u8g2_SendBuffer(&u8g2);
-    // vTaskDelay(4000 / portTICK_PERIOD_MS);
+static void button_select_short_cb(void *arg, void *usr_data) {
+    // Only handle select when menu is active - main button system handles menu entry
+    if (g_menu_system && g_menu_system->is_in_menu()) {
+        g_menu_system->handle_select();
+    }
+}
 
-    auto check_log_start = []() {
-        static bool prev_busy{};
-        if (prev_busy != gctx.logger_control.busy) {
-            u8g2_SendF(&u8g2, "c", 0xa7);
-            vTaskDelay(200 / portTICK_PERIOD_MS);
-            u8g2_SendF(&u8g2, "c", 0xa6);
-            prev_busy = gctx.logger_control.busy;
+static void button_select_long_cb(void *arg, void *usr_data) {
+    // Handle back/exit when in menu
+    if (g_menu_system && g_menu_system->is_in_menu()) {
+        g_menu_system->handle_back();
+    }
+}
+
+// Display helper functions
+static void check_log_start() {
+    static bool prev_busy = false;
+    if (prev_busy != gctx.logger_control.busy) {
+        u8g2_SendF(&u8g2, "c", 0xa7);
+        vTaskDelay(200 / portTICK_PERIOD_MS);
+        u8g2_SendF(&u8g2, "c", 0xa6);
+        prev_busy = gctx.logger_control.busy;
+    }
+}
+
+static void draw_status_info(bool is_large_display = false) {
+    static int total_time_s = 0;
+    static std::string fname = "IDLE";
+    
+    if (xSemaphoreTake(gctx.logger_control.mutex, portMAX_DELAY)) {
+        if (gctx.logger_control.busy && gctx.logger_control.file_name) {
+            total_time_s = (uint64_t)gctx.logger_control.total_samples_written *
+                          (uint64_t)gctx.gyro_ring->GetInterval() / 1000000ULL;
+            std::string full_fname = std::string(gctx.logger_control.file_name).substr(10);
+            fname = full_fname.substr(1, 7);
+        } else if (!gctx.logger_control.busy) {
+            fname = "IDLE";
         }
-        };
+        xSemaphoreGive(gctx.logger_control.mutex);
+    }
 
-    auto redraw = []() {
-        static int total_time_s{};
+    auto df_info = get_free_space_kb();
+    char storage_buf[16];
+    if (df_info.first < 10000) {
+        snprintf(storage_buf, 16, "%.1fM", df_info.first / 1e3);
+    } else {
+        snprintf(storage_buf, 16, "%.1fG", df_info.first / 1e6);
+    }
 
-        static std::string fname{ "IDLE" };
-        if (xSemaphoreTake(gctx.logger_control.mutex, portMAX_DELAY)) {
-            if (gctx.logger_control.busy && gctx.logger_control.file_name) {
-                total_time_s = (uint64_t)gctx.logger_control.total_samples_written *
-                    (uint64_t)gctx.gyro_ring->GetInterval() / 1000000ULL;
-                fname = std::string(gctx.logger_control.file_name).substr(10);
-                fname = fname.substr(1, 7);
-            }
-            if (gctx.logger_control.busy != last_busy_state) {
-                total_all_record_s += total_time_s;
-                last_busy_state = gctx.logger_control.busy;
-            }
-
-            xSemaphoreGive(gctx.logger_control.mutex);
-        }
-
-        char time_buf[18];
-        snprintf(time_buf, 18, "R:%02d:%02d:%02d", total_time_s / 3600,
-            total_time_s / 60, total_time_s % 60);
-        char total_time_buf[18];
-        snprintf(total_time_buf, 18, "T:%02d:%02d:%02d", total_all_record_s / 3600,
-            total_all_record_s / 60, total_all_record_s % 60);
-
-        auto df_info = get_free_space_kb();
-        char storage_buf[6];
-        if (df_info.first < 10000) {
-            snprintf(storage_buf, 6, "%.1fM", df_info.first / 1e3);
-        } else {
-            snprintf(storage_buf, 6, "%.1fG", df_info.first / 1e6);
-        }
-
-        xSemaphoreTake(display_mtx, portMAX_DELAY);
-
-        u8g2_ClearBuffer(&u8g2);
-        u8g2_SetFont(&u8g2, u8g2_font_micro_tr);
-        u8g2_SetFontRefHeightText(&u8g2);
-        u8g2_SetFontPosTop(&u8g2);
-
+    if (is_large_display) {
+        // 128x64 display layout
         u8g2_SetFont(&u8g2, u8g2_font_9x15_tf);
         u8g2_SetFontRefHeightText(&u8g2);
         u8g2_SetFontPosTop(&u8g2);
 
-        if (last_busy_state) {
+        // Highlight filename if logging
+        if (gctx.logger_control.busy) {
             u8g2_DrawBox(&u8g2, 0, 0, 128, 13);
             u8g2_SetDrawColor(&u8g2, 0);
         }
@@ -284,12 +161,17 @@ void work_128x64() {
         u8g2_DrawStr(&u8g2, 0, 0, fname.c_str());
         u8g2_DrawStr(&u8g2, 118, 0, gctx.wifi_active ? "!" : " ");
 
-        if (last_busy_state) {
+        if (gctx.logger_control.busy) {
             u8g2_SetDrawColor(&u8g2, 1);
         }
 
         u8g2_DrawLine(&u8g2, 0, 13, 127, 13);
         u8g2_DrawLine(&u8g2, 0, 15, 127, 15);
+
+        // Time and storage info
+        char time_buf[18];
+        snprintf(time_buf, 18, "R:%02d:%02d:%02d", 
+                total_time_s / 3600, (total_time_s / 60) % 60, total_time_s % 60);
 
         u8g2_SetFont(&u8g2, u8g2_font_mozart_nbp_tr);
         u8g2_SetFontRefHeightText(&u8g2);
@@ -297,18 +179,42 @@ void work_128x64() {
         u8g2_DrawStr(&u8g2, 0, 16, time_buf);
         u8g2_DrawStr(&u8g2, 98, 16, storage_buf);
 
-        u8g2_DrawStr(&u8g2, 0, 24, total_time_buf);
+    } else {
+        // 64x32 display layout
+        u8g2_SetFont(&u8g2, u8g2_font_9x15_tf);
+        u8g2_SetFontRefHeightText(&u8g2);
+        u8g2_SetFontPosTop(&u8g2);
+        u8g2_DrawStr(&u8g2, 0, 0, fname.c_str());
 
-        // u8g2_DrawLine(&u8g2, 0, 45, 127, 45);
-        // if (last_busy_state) {
-        //     static int pos = 0;
-        //     for (int i = 0; i <= 128; i += 16) {
-        //         u8g2_DrawBox(&u8g2, (pos + i) % (128 + 16) - 8, 46, 8, 3);
-        //     }
-        //     pos += 4;
-        // }
-        u8g2_DrawLine(&u8g2, 0, 52, 127, 52);
+        char info_buf[32];
+        snprintf(info_buf, 32, "%02d:%02d %s%c", 
+                total_time_s / 60, total_time_s % 60, 
+                storage_buf, gctx.wifi_active ? '!' : ' ');
 
+        u8g2_SetFont(&u8g2, u8g2_font_mozart_nbp_tr);
+        u8g2_SetFontRefHeightText(&u8g2);
+        u8g2_SetFontPosTop(&u8g2);
+        u8g2_DrawStr(&u8g2, 0, 13, info_buf);
+    }
+}
+
+static void draw_gyro_data(bool is_large_display = false) {
+    xSemaphoreTake(gctx.logger_control.accel_raw_mtx, portMAX_DELAY);
+    int gx = gctx.logger_control.gyro_raw[0] * 10;
+    int gy = gctx.logger_control.gyro_raw[1] * 10;
+    int gz = gctx.logger_control.gyro_raw[2] * 10;
+    int ax = gctx.logger_control.accel_raw[0] * 8;
+    int ay = gctx.logger_control.accel_raw[1] * 8;
+    int az = gctx.logger_control.accel_raw[2] * 8;
+    xSemaphoreGive(gctx.logger_control.accel_raw_mtx);
+
+    if (is_large_display) {
+        // 128x64 display - bottom area for gyro data
+        u8g2_SetDrawColor(&u8g2, 0);
+        u8g2_DrawBox(&u8g2, 4, 60, 123, 4);
+        u8g2_SetDrawColor(&u8g2, 1);
+
+        // Axis labels
         u8g2_SetFont(&u8g2, u8g2_font_3x5im_tr);
         u8g2_DrawStr(&u8g2, 0, 53, "G");
         u8g2_DrawStr(&u8g2, 0, 59, "A");
@@ -316,25 +222,7 @@ void work_128x64() {
         u8g2_DrawStr(&u8g2, 59, 53, "Y");
         u8g2_DrawStr(&u8g2, 99, 53, "Z");
 
-        xSemaphoreGive(display_mtx);
-        };
-
-    auto redraw_gyro = []() {
-        xSemaphoreTake(gctx.logger_control.accel_raw_mtx, portMAX_DELAY);
-        int gx = gctx.logger_control.gyro_raw[0] * 10;
-        int gy = gctx.logger_control.gyro_raw[1] * 10;
-        int gz = gctx.logger_control.gyro_raw[2] * 10;
-
-        int ax = gctx.logger_control.accel_raw[0] * 8;
-        int ay = gctx.logger_control.accel_raw[1] * 8;
-        int az = gctx.logger_control.accel_raw[2] * 8;
-        xSemaphoreGive(gctx.logger_control.accel_raw_mtx);
-
-        xSemaphoreTake(display_mtx, portMAX_DELAY);
-        u8g2_SetDrawColor(&u8g2, 0);
-        u8g2_DrawBox(&u8g2, 4, 60, 123, 4);
-        u8g2_SetDrawColor(&u8g2, 1);
-
+        // Center lines and data visualization
         u8g2_DrawLine(&u8g2, 20, 60, 20, 63);
         u8g2_DrawLine(&u8g2, 60, 60, 60, 63);
         u8g2_DrawLine(&u8g2, 100, 60, 100, 63);
@@ -347,39 +235,292 @@ void work_128x64() {
         u8g2_DrawLine(&u8g2, 60, 63, std::min(std::max(60 + ay, 50), 80), 63);
         u8g2_DrawLine(&u8g2, 100, 63, std::min(std::max(100 + az, 80), 120), 63);
 
-        xSemaphoreGive(display_mtx);
-        };
+    } else {
+        // 64x32 display - bottom area
+        u8g2_SetDrawColor(&u8g2, 0);
+        u8g2_DrawBox(&u8g2, 0, 24, 64, 8);
+        u8g2_SetDrawColor(&u8g2, 1);
 
-    uint8_t width_tiles = u8g2_GetBufferTileWidth(&u8g2);
-    uint8_t height_tiles = u8g2_GetBufferTileHeight(&u8g2);
+        // Activity indicator when logging
+        if (gctx.logger_control.busy) {
+            static int pos = 0;
+            for (int i = 0; i <= 64; i += 16) {
+                u8g2_DrawBox(&u8g2, (pos + i) % (64 + 16) - 8, 24, 8, 3);
+            }
+            pos += 4;
+        }
+
+        // Gyro visualization
+        u8g2_DrawLine(&u8g2, 10, 28, std::min(std::max(10 + gx, 0), 20), 28);
+        u8g2_DrawLine(&u8g2, 10, 28, 10, 31);
+        u8g2_DrawLine(&u8g2, 30, 28, std::min(std::max(30 + gy, 20), 40), 28);
+        u8g2_DrawLine(&u8g2, 30, 28, 30, 31);
+        u8g2_DrawLine(&u8g2, 50, 28, std::min(std::max(50 + gz, 40), 60), 28);
+        u8g2_DrawLine(&u8g2, 50, 28, 50, 31);
+
+        // Accel visualization
+        u8g2_DrawLine(&u8g2, 10, 30, std::min(std::max(10 + ax, 0), 20), 30);
+        u8g2_DrawLine(&u8g2, 10, 30, 10, 31);
+        u8g2_DrawLine(&u8g2, 30, 30, std::min(std::max(30 + ay, 20), 40), 30);
+        u8g2_DrawLine(&u8g2, 30, 30, 30, 31);
+        u8g2_DrawLine(&u8g2, 50, 30, std::min(std::max(50 + az, 40), 60), 30);
+        u8g2_DrawLine(&u8g2, 50, 30, 50, 31);
+    }
+}
+
+static void display_main_screen(bool is_large_display = false) {
+    xSemaphoreTake(display_mtx, portMAX_DELAY);
+    u8g2_ClearBuffer(&u8g2);
+    draw_status_info(is_large_display);
+    xSemaphoreGive(display_mtx);
+}
+
+static void display_update_gyro(bool is_large_display = false) {
+    xSemaphoreTake(display_mtx, portMAX_DELAY);
+    draw_gyro_data(is_large_display);
+    xSemaphoreGive(display_mtx);
+}
+
+void work_64x32() {
+    // Show logo on startup
+    u8g2_ClearBuffer(&u8g2);
+    u8g2_DrawXBM(&u8g2, 0, 3, 64, 26, logo_64_26);
+    u8g2_SendBuffer(&u8g2);
+    vTaskDelay(2000 / portTICK_PERIOD_MS);
 
     auto last_redraw = esp_timer_get_time();
     auto last_full_redraw = esp_timer_get_time();
 
-    while (1) {
+    while (true) {
         check_log_start();
-        redraw();
-        redraw_gyro();
+        
+        // Handle menu display
+        if (g_menu_system && g_menu_system->is_in_menu()) {
+            xSemaphoreTake(display_mtx, portMAX_DELAY);
+            g_menu_system->draw();
+            u8g2_SendBuffer(&u8g2);
+            xSemaphoreGive(display_mtx);
+            vTaskDelay(50 / portTICK_PERIOD_MS);
+            continue;
+        }
+        
+        // Normal display mode
+        display_main_screen(false);
+        display_update_gyro(false);
         u8g2_SendBuffer(&u8g2);
         last_full_redraw = esp_timer_get_time();
 
+        // Fast gyro updates
         for (int i = 0; i < 10; ++i) {
             while (esp_timer_get_time() - last_redraw < 100000) {
                 vTaskDelay(10 / portTICK_PERIOD_MS);
                 check_log_start();
             }
+            
+            if (g_menu_system && g_menu_system->is_in_menu()) break;
+            
             check_log_start();
-            redraw_gyro();
-            u8g2_UpdateDisplayArea(&u8g2, 0, 7, 16, 1);
-
+            display_update_gyro(false);
+            u8g2_UpdateDisplayArea(&u8g2, 0, 3, 8, 1);
             last_redraw = esp_timer_get_time();
-            if (last_redraw - last_full_redraw > 900000) {
-                break;
-            }
+            
+            if (last_redraw - last_full_redraw > 900000) break;
         }
     }
 }
 
+void work_128x64() {
+    static int total_all_record_s = 0;
+    static bool last_busy_state = false;
+
+    auto last_redraw = esp_timer_get_time();
+    auto last_full_redraw = esp_timer_get_time();
+
+    while (true) {
+        check_log_start();
+        
+        // Handle menu display
+        if (g_menu_system && g_menu_system->is_in_menu()) {
+            xSemaphoreTake(display_mtx, portMAX_DELAY);
+            g_menu_system->draw();
+            u8g2_SendBuffer(&u8g2);
+            xSemaphoreGive(display_mtx);
+            vTaskDelay(50 / portTICK_PERIOD_MS);
+            continue;
+        }
+        
+        // Update total recording time
+        if (xSemaphoreTake(gctx.logger_control.mutex, portMAX_DELAY)) {
+            if (gctx.logger_control.busy != last_busy_state) {
+                if (!gctx.logger_control.busy && last_busy_state) {
+                    // Just stopped logging, add to total
+                    int session_time = (uint64_t)gctx.logger_control.total_samples_written *
+                                      (uint64_t)gctx.gyro_ring->GetInterval() / 1000000ULL;
+                    total_all_record_s += session_time;
+                }
+                last_busy_state = gctx.logger_control.busy;
+            }
+            xSemaphoreGive(gctx.logger_control.mutex);
+        }
+        
+        // Normal display mode
+        display_main_screen(true);
+        
+        // Draw total time
+        xSemaphoreTake(display_mtx, portMAX_DELAY);
+        char total_time_buf[18];
+        snprintf(total_time_buf, 18, "T:%02d:%02d:%02d", 
+                total_all_record_s / 3600, (total_all_record_s / 60) % 60, total_all_record_s % 60);
+        u8g2_SetFont(&u8g2, u8g2_font_mozart_nbp_tr);
+        u8g2_DrawStr(&u8g2, 0, 24, total_time_buf);
+        u8g2_DrawLine(&u8g2, 0, 52, 127, 52);
+        xSemaphoreGive(display_mtx);
+        
+        display_update_gyro(true);
+        u8g2_SendBuffer(&u8g2);
+        last_full_redraw = esp_timer_get_time();
+
+        // Fast gyro updates
+        for (int i = 0; i < 10; ++i) {
+            while (esp_timer_get_time() - last_redraw < 100000) {
+                vTaskDelay(10 / portTICK_PERIOD_MS);
+                check_log_start();
+            }
+            
+            if (g_menu_system && g_menu_system->is_in_menu()) break;
+            
+            check_log_start();
+            display_update_gyro(true);
+            u8g2_UpdateDisplayArea(&u8g2, 0, 7, 16, 1);
+            last_redraw = esp_timer_get_time();
+            
+            if (last_redraw - last_full_redraw > 900000) break;
+        }
+    }
+}
+
+// Button handler task for menu navigation
+void display_button_task(void* params) {
+    gpio_num_t up_pin = static_cast<gpio_num_t>(gctx.settings_manager->Get("up_pin"));
+    gpio_num_t down_pin = static_cast<gpio_num_t>(gctx.settings_manager->Get("down_pin"));
+    gpio_num_t btn_pin = static_cast<gpio_num_t>(gctx.settings_manager->Get("btn_pin"));
+
+    // Only initialize separate up/down buttons if they are configured and different from main button
+    if (up_pin < 0 || down_pin < 0 || up_pin == btn_pin || down_pin == btn_pin) {
+        ESP_LOGI("Display", "Using single button mode - menu controlled by main button system");
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    button_config_t btn_cfg = {
+        .long_press_time = 2000,
+        .short_press_time = 50,
+    };
+
+    button_gpio_config_t gpio_cfg = {
+        .gpio_num = up_pin,
+        .active_level = 0,
+        .enable_power_save = false,
+        .disable_pull = false,
+    };
+
+    // Initialize up button
+    button_handle_t up_btn_handle;
+    esp_err_t ret = iot_button_new_gpio_device(&btn_cfg, &gpio_cfg, &up_btn_handle);
+    if (ret == ESP_OK) {
+        iot_button_register_cb(up_btn_handle, BUTTON_SINGLE_CLICK, NULL, button_up_cb, NULL);
+    }
+
+    // Initialize down button
+    gpio_cfg.gpio_num = down_pin;
+    button_handle_t down_btn_handle;
+    ret = iot_button_new_gpio_device(&btn_cfg, &gpio_cfg, &down_btn_handle);
+    if (ret == ESP_OK) {
+        iot_button_register_cb(down_btn_handle, BUTTON_SINGLE_CLICK, NULL, button_down_cb, NULL);
+    }
+
+    // NO select button handler here - handled by main button system
+    ESP_LOGI("Display", "Menu navigation buttons initialized on GPIO %d/%d", up_pin, down_pin);
+
+    // Keep task alive
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+void display_setup() { 
+    display_mtx = xSemaphoreCreateMutex(); 
+}
+
+void display_task(void* params) {
+    int display_type = gctx.settings_manager->Get("display_type");
+    ESP_LOGI("Display", "Display type: %d", display_type);
+    
+    switch (display_type) {
+    case 0:
+        vTaskDelete(nullptr);
+        break;
+        
+    case 1: // SSD1306 64x32
+        u8g2_Setup_ssd1306_i2c_64x32_1f_f(&u8g2, U8G2_R0, u8x8_byte_esplog, u8x8_gpio_and_delay_esplog);
+        u8g2_SetI2CAddress(&u8g2, 0x78);
+        u8g2_InitDisplay(&u8g2);
+        u8g2_SetPowerSave(&u8g2, 0);
+        display_on = true;
+        
+        // Initialize menu system on heap, not stack
+        if (!g_menu_system) {
+            g_menu_system = new MenuSystem(&u8g2);
+            if (g_menu_system) {
+                g_menu_system->init();
+            }
+        }
+        
+        // Start button handler task
+        xTaskCreate(display_button_task, "display_btn", 3072, nullptr, 5, nullptr);
+        
+        work_64x32();
+        break;
+        
+    case 2: // ESP32-C3-0.42LCD (72x40)
+        u8g2_Setup_ssd1306_i2c_72x40_er_f(&u8g2, U8G2_R0, u8x8_byte_esplog, u8x8_gpio_and_delay_esplog);
+        u8g2_SetI2CAddress(&u8g2, 0x78);
+        u8g2_InitDisplay(&u8g2);
+        u8g2_SetPowerSave(&u8g2, 0);
+        display_on = true;
+        
+        if (!g_menu_system) {
+            g_menu_system = new MenuSystem(&u8g2);
+            if (g_menu_system) {
+                g_menu_system->init();
+            }
+        }
+        xTaskCreate(display_button_task, "display_btn", 3072, nullptr, 5, nullptr);
+        
+        work_64x32(); // Use same layout as 64x32
+        break;
+        
+    case 3: // SH1106 128x64
+        u8g2_Setup_sh1106_i2c_128x64_noname_f(&u8g2, U8G2_R0, u8x8_byte_esplog, u8x8_gpio_and_delay_esplog);
+        u8g2_SetI2CAddress(&u8g2, 0x78);
+        u8g2_InitDisplay(&u8g2);
+        u8g2_SetPowerSave(&u8g2, 0);
+        display_on = true;
+        
+        if (!g_menu_system) {
+            g_menu_system = new MenuSystem(&u8g2);
+            if (g_menu_system) {
+                g_menu_system->init();
+            }
+        }
+        xTaskCreate(display_button_task, "display_btn", 3072, nullptr, 5, nullptr);
+        
+        work_128x64();
+        break;
+    }
+}
+
+// Utility functions for screen capture and dimensions
 void oled_capture(uint8_t* out) {
     if (!display_on) return;
     xSemaphoreTake(display_mtx, portMAX_DELAY);
@@ -411,43 +552,4 @@ int oled_get_width() {
 int oled_get_height() {
     if (!display_on) return 32;
     return u8g2_GetDisplayHeight(&u8g2);
-}
-
-void display_setup() { display_mtx = xSemaphoreCreateMutex(); }
-
-void display_task(void* params) {
-    int display_type = gctx.settings_manager->Get("display_type");
-    ESP_LOGI("Display", "Display type: %d", display_type);
-    switch (display_type) {
-    case 0:
-        vTaskDelete(nullptr);
-        break;
-    case 1:
-        u8g2_Setup_ssd1306_i2c_64x32_1f_f(&u8g2, U8G2_R0, u8x8_byte_esplog,
-            u8x8_gpio_and_delay_esplog);
-        u8g2_SetI2CAddress(&u8g2, 0x78);
-        u8g2_InitDisplay(&u8g2);
-        u8g2_SetPowerSave(&u8g2, 0);
-        display_on = true;
-        work_64x32();
-        break;
-    case 2:  // ESP32-C3-0.42LCD
-        u8g2_Setup_ssd1306_i2c_72x40_er_f(&u8g2, U8G2_R0, u8x8_byte_esplog,
-            u8x8_gpio_and_delay_esplog);
-        u8g2_SetI2CAddress(&u8g2, 0x78);
-        u8g2_InitDisplay(&u8g2);
-        u8g2_SetPowerSave(&u8g2, 0);
-        display_on = true;
-        work_64x32();
-        break;
-    case 3:
-        u8g2_Setup_sh1106_i2c_128x64_noname_f(&u8g2, U8G2_R0, u8x8_byte_esplog,
-            u8x8_gpio_and_delay_esplog);
-        u8g2_SetI2CAddress(&u8g2, 0x78);
-        u8g2_InitDisplay(&u8g2);
-        u8g2_SetPowerSave(&u8g2, 0);
-        display_on = true;
-        work_128x64();
-        break;
-    }
 }
