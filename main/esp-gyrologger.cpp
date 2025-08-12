@@ -90,7 +90,7 @@ void app_main_cpp(void) {
     } else {
         xTaskCreate(led_strip_task, "led-task", 4096, NULL, configMAX_PRIORITIES - 4, NULL);
     }
-    xTaskCreate(button_task, "button-task", 4096, NULL, configMAX_PRIORITIES - 4, NULL);
+    // Button task moved to display system - no separate button task needed
     xTaskCreate(cam_control_task, "cam-task", 4096, NULL, configMAX_PRIORITIES - 4, NULL);
     xTaskCreate(display_task, "display-task", 8192, NULL, configMAX_PRIORITIES - 4, NULL);
 

@@ -18,6 +18,7 @@ extern "C" {
 #include "filters/gyro_ring.hpp"
 #include "global_context.hpp"
 #include "storage/storage_fat.hpp"
+#include "wifi/wifi.hpp"
 
 #include <string>
 
@@ -84,7 +85,39 @@ static bool display_on = false;
 static u8g2_t u8g2;
 static SemaphoreHandle_t display_mtx;
 
-// Button event callbacks for menu navigation
+// Button event callbacks - consolidated all button handling here
+static void button_main_short_cb(void *arg, void *usr_data) {
+    // Short press: only toggle logging when NOT in menu
+    if (g_menu_system && g_menu_system->is_in_menu()) {
+        // In menu: handle select
+        g_menu_system->handle_select();
+    } else {
+        // Not in menu: toggle logging
+        gctx.logger_control.active = !gctx.logger_control.active;
+        
+        if (gctx.settings_manager->Get("wifi_stop_act") > 0.5) {
+            if (gctx.logger_control.active) {
+                wifi_stop();
+            } else {
+                wifi_start();
+            }
+        }
+    }
+}
+
+static void button_main_long_cb(void *arg, void *usr_data) {
+    // Long press: enter/exit menu
+    if (g_menu_system) {
+        if (g_menu_system->is_in_menu()) {
+            // In menu: go back/exit
+            g_menu_system->handle_back();
+        } else {
+            // Not in menu: enter menu
+            g_menu_system->set_menu_mode(true);
+        }
+    }
+}
+
 static void button_up_cb(void *arg, void *usr_data) {
     if (g_menu_system && g_menu_system->is_in_menu()) {
         g_menu_system->handle_up();
@@ -94,20 +127,6 @@ static void button_up_cb(void *arg, void *usr_data) {
 static void button_down_cb(void *arg, void *usr_data) {
     if (g_menu_system && g_menu_system->is_in_menu()) {
         g_menu_system->handle_down();
-    }
-}
-
-static void button_select_short_cb(void *arg, void *usr_data) {
-    // Only handle select when menu is active - main button system handles menu entry
-    if (g_menu_system && g_menu_system->is_in_menu()) {
-        g_menu_system->handle_select();
-    }
-}
-
-static void button_select_long_cb(void *arg, void *usr_data) {
-    // Handle back/exit when in menu
-    if (g_menu_system && g_menu_system->is_in_menu()) {
-        g_menu_system->handle_back();
     }
 }
 
@@ -399,48 +418,72 @@ void work_128x64() {
     }
 }
 
-// Button handler task for menu navigation
-void display_button_task(void* params) {
+// Comprehensive button handler task - handles all buttons for the device
+void button_task(void* params) {
+    // Handle loop mode auto-start
+    if (gctx.settings_manager->Get("loop_mode") > 0.5) {
+        gctx.logger_control.active = true;
+    }
+
     gpio_num_t up_pin = static_cast<gpio_num_t>(gctx.settings_manager->Get("up_pin"));
     gpio_num_t down_pin = static_cast<gpio_num_t>(gctx.settings_manager->Get("down_pin"));
     gpio_num_t btn_pin = static_cast<gpio_num_t>(gctx.settings_manager->Get("btn_pin"));
 
-    // Only initialize separate up/down buttons if they are configured and different from main button
-    if (up_pin < 0 || down_pin < 0 || up_pin == btn_pin || down_pin == btn_pin) {
-        ESP_LOGI("Display", "Using single button mode - menu controlled by main button system");
+    if (btn_pin < 0) {
+        ESP_LOGE("Display", "Main button pin not configured");
         vTaskDelete(nullptr);
         return;
     }
 
     button_config_t btn_cfg = {
-        .long_press_time = 2000,
-        .short_press_time = 50,
+        .long_press_time = 2000,    // 2 seconds for menu entry
+        .short_press_time = 50,     // 50ms for short press
     };
 
+    // Initialize main button (always required)
     button_gpio_config_t gpio_cfg = {
-        .gpio_num = up_pin,
+        .gpio_num = btn_pin,
         .active_level = 0,
         .enable_power_save = false,
         .disable_pull = false,
     };
 
-    // Initialize up button
-    button_handle_t up_btn_handle;
-    esp_err_t ret = iot_button_new_gpio_device(&btn_cfg, &gpio_cfg, &up_btn_handle);
-    if (ret == ESP_OK) {
-        iot_button_register_cb(up_btn_handle, BUTTON_SINGLE_CLICK, NULL, button_up_cb, NULL);
+    button_handle_t btn_handle;
+    esp_err_t ret = iot_button_new_gpio_device(&btn_cfg, &gpio_cfg, &btn_handle);
+    if (ret != ESP_OK) {
+        ESP_LOGE("Display", "Failed to create main button device: %s", esp_err_to_name(ret));
+        vTaskDelete(nullptr);
+        return;
     }
 
-    // Initialize down button
-    gpio_cfg.gpio_num = down_pin;
-    button_handle_t down_btn_handle;
-    ret = iot_button_new_gpio_device(&btn_cfg, &gpio_cfg, &down_btn_handle);
-    if (ret == ESP_OK) {
-        iot_button_register_cb(down_btn_handle, BUTTON_SINGLE_CLICK, NULL, button_down_cb, NULL);
+    // Register main button callbacks
+    iot_button_register_cb(btn_handle, BUTTON_SINGLE_CLICK, NULL, button_main_short_cb, NULL);
+    iot_button_register_cb(btn_handle, BUTTON_LONG_PRESS_START, NULL, button_main_long_cb, NULL);
+
+    // Initialize up/down buttons if configured and different from main button
+    button_handle_t up_btn_handle = nullptr;
+    button_handle_t down_btn_handle = nullptr;
+    
+    if (up_pin >= 0 && up_pin != btn_pin) {
+        gpio_cfg.gpio_num = up_pin;
+        ret = iot_button_new_gpio_device(&btn_cfg, &gpio_cfg, &up_btn_handle);
+        if (ret == ESP_OK) {
+            iot_button_register_cb(up_btn_handle, BUTTON_SINGLE_CLICK, NULL, button_up_cb, NULL);
+            ESP_LOGI("Display", "Up button initialized on GPIO %d", up_pin);
+        }
     }
 
-    // NO select button handler here - handled by main button system
-    ESP_LOGI("Display", "Menu navigation buttons initialized on GPIO %d/%d", up_pin, down_pin);
+    if (down_pin >= 0 && down_pin != btn_pin) {
+        gpio_cfg.gpio_num = down_pin;
+        ret = iot_button_new_gpio_device(&btn_cfg, &gpio_cfg, &down_btn_handle);
+        if (ret == ESP_OK) {
+            iot_button_register_cb(down_btn_handle, BUTTON_SINGLE_CLICK, NULL, button_down_cb, NULL);
+            ESP_LOGI("Display", "Down button initialized on GPIO %d", down_pin);
+        }
+    }
+
+    ESP_LOGI("Display", "All buttons initialized - Main: GPIO %d, Up: GPIO %d, Down: GPIO %d", 
+             btn_pin, up_pin, down_pin);
 
     // Keep task alive
     while (true) {
@@ -476,8 +519,8 @@ void display_task(void* params) {
             }
         }
         
-        // Start button handler task
-        xTaskCreate(display_button_task, "display_btn", 3072, nullptr, 5, nullptr);
+        // Start comprehensive button handler task
+        xTaskCreate(button_task, "button-task", 4096, nullptr, 5, nullptr);
         
         work_64x32();
         break;
@@ -495,7 +538,7 @@ void display_task(void* params) {
                 g_menu_system->init();
             }
         }
-        xTaskCreate(display_button_task, "display_btn", 3072, nullptr, 5, nullptr);
+        xTaskCreate(button_task, "button-task", 4096, nullptr, 5, nullptr);
         
         work_64x32(); // Use same layout as 64x32
         break;
@@ -513,7 +556,7 @@ void display_task(void* params) {
                 g_menu_system->init();
             }
         }
-        xTaskCreate(display_button_task, "display_btn", 3072, nullptr, 5, nullptr);
+        xTaskCreate(button_task, "button-task", 4096, nullptr, 5, nullptr);
         
         work_128x64();
         break;
