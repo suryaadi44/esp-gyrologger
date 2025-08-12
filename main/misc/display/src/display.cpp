@@ -350,34 +350,6 @@ void work_128x64() {
         xSemaphoreGive(display_mtx);
         };
 
-    auto redraw_recording_state = []() {
-        static bool last_blinking_state = false;
-        static uint64_t last_blinking_time = 0;
-
-        if (!last_busy_state) {
-            last_blinking_state = false;
-            return;
-        }
-
-        // change blinking state every 500ms
-        if (esp_timer_get_time() - last_blinking_time > 500000) {
-            last_blinking_time = esp_timer_get_time();
-            last_blinking_state = !last_blinking_state;
-        }
-
-        xSemaphoreTake(display_mtx, portMAX_DELAY);
-
-        if (last_blinking_state) {
-            u8g2_SetDrawColor(&u8g2, 0);
-            u8g2_DrawDisc(&u8g2, 120, 6, 5, U8G2_DRAW_ALL);
-        } else {
-            u8g2_SetDrawColor(&u8g2, 1);
-            u8g2_DrawDisc(&u8g2, 120, 6, 5, U8G2_DRAW_ALL);
-        }
-
-        xSemaphoreGive(display_mtx);
-        };
-
     uint8_t width_tiles = u8g2_GetBufferTileWidth(&u8g2);
     uint8_t height_tiles = u8g2_GetBufferTileHeight(&u8g2);
 
@@ -387,7 +359,6 @@ void work_128x64() {
     while (1) {
         check_log_start();
         redraw();
-        redraw_recording_state();
         redraw_gyro();
         u8g2_SendBuffer(&u8g2);
         last_full_redraw = esp_timer_get_time();
@@ -398,10 +369,6 @@ void work_128x64() {
                 check_log_start();
             }
             check_log_start();
-
-            redraw_recording_state();
-            u8g2_UpdateDisplayArea(&u8g2, 15, 0, 15, 0);
-
             redraw_gyro();
             u8g2_UpdateDisplayArea(&u8g2, 0, 7, 16, 1);
 
