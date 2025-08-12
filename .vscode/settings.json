@@ -119,7 +119,10 @@
         "esp_check.h": "c",
         "esp_wifi.h": "c",
         "variant": "cpp",
-        "gyro_ring.hpp": "c"
+        "gyro_ring.hpp": "c",
+        "bit": "cpp",
+        "charconv": "cpp",
+        "format": "cpp"
     },
     "idf.flashType": "UART",
     "idf.adapterTargetName": "esp32c3",

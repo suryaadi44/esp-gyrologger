@@ -29,9 +29,9 @@ extern "C" {
 
 #include "storage/filenames.hpp"
 
-static esp_err_t find_good_filename(char *buf) {
-    DIR *dp;
-    struct dirent *ep;
+static esp_err_t find_good_filename(char* buf) {
+    DIR* dp;
+    struct dirent* ep;
     dp = opendir("/spiflash");
     int max_idx = 0;
     if (dp != NULL) {
@@ -65,8 +65,8 @@ static esp_err_t find_good_filename(char *buf) {
 }
 
 static esp_err_t delete_oldest() {
-    DIR *dp;
-    struct dirent *ep;
+    DIR* dp;
+    struct dirent* ep;
     dp = opendir("/spiflash");
     std::string file_to_delete{};
     int min_idx = std::numeric_limits<int>::max();
@@ -78,7 +78,7 @@ static esp_err_t delete_oldest() {
                 continue;
             }
             int idx = ((filename[1] - 'A') * 26 + (filename[2] - 'A')) * 100000 +
-                      std::stoi(filename.substr(3, 5));
+                std::stoi(filename.substr(3, 5));
             if (idx < min_idx) {
                 min_idx = idx;
                 file_to_delete = "/spiflash/" + filename;
@@ -95,12 +95,12 @@ static esp_err_t delete_oldest() {
 }
 
 extern "C" {
-int esp_vfs_fsync(int fd);
+    int esp_vfs_fsync(int fd);
 }
 
 static char file_name_buf[30];
-void logger_task(void *params_pvoid) {
-    FILE *f = NULL;
+void logger_task(void* params_pvoid) {
+    FILE* f = NULL;
 
     Coder encoder(kBlockSize, gctx.settings_manager->Get("fixed_qp"));
 
@@ -148,8 +148,8 @@ void logger_task(void *params_pvoid) {
 
                 auto tmp = encoder.encode_block(work_result.quats);
 
-                auto &bytes_to_write = tmp.first;
-                auto &max_error_rad = tmp.second;
+                auto& bytes_to_write = tmp.first;
+                auto& max_error_rad = tmp.second;
 
                 auto buf_ptr = bytes_to_write.begin();
                 const auto buf_end_ptr = bytes_to_write.end();
@@ -157,9 +157,9 @@ void logger_task(void *params_pvoid) {
 
                 while (buf_ptr != buf_end_ptr) {
                     int written = fwrite(&(*buf_ptr), 1,
-                                         std::min(static_cast<size_t>(16),
-                                                  static_cast<size_t>(buf_end_ptr - buf_ptr)),
-                                         f);
+                        std::min(static_cast<size_t>(16),
+                            static_cast<size_t>(buf_end_ptr - buf_ptr)),
+                        f);
                     buf_ptr += written;
                     if (!written) {
                         vTaskDelay(1);
@@ -168,16 +168,16 @@ void logger_task(void *params_pvoid) {
                 auto cur_dump = xTaskGetTickCount();
                 double elapsed = (xTaskGetTickCount() - prev_dump) * 1.0 / configTICK_RATE_HZ;
                 prev_dump = cur_dump;
-                ESP_LOGI(TAG, "%d bytes, capacity = %.2f h, max_error = % .4f ", (int)out_buf_size,
-                         3000000 / (out_buf_size / elapsed) / 60 / 60,
-                         float(max_error_rad) * 180 / M_PI);
+                // ESP_LOGI(TAG, "%d bytes, capacity = %.2f h, max_error = % .4f ", (int)out_buf_size,
+                        //  3000000 / (out_buf_size / elapsed) / 60 / 60,
+                        //  float(max_error_rad) * 180 / M_PI);
 
                 // Dump accelerometer data
                 if (work_result.accels_len) {
                     uint8_t accel_count = work_result.accels_len / 3;
                     fwrite(&accel_count, 1, 1, f);
                     fwrite(work_result.accels, 2, work_result.accels_len, f);
-                    ESP_LOGI(TAG, "%d bytes of accelerometer data", accel_count * 6);
+                    // ESP_LOGI(TAG, "%d bytes of accelerometer data", accel_count * 6);
                 }
 
             } else {
