@@ -8,15 +8,37 @@ extern "C" {
 #include <hal/gpio_types.h>
 #include <driver/gpio.h>
 #include <driver/sigmadelta.h>
+#include <esp_log.h>
 
 #include <driver/rmt.h>
 #include "led_strip/led_strip.h"
+#include "iot_button.h"
+#include "button_gpio.h"
 
 #include <freertos/task.h>
 }
 
 static gpio_num_t led_gpio{};
 static gpio_num_t btn_gpio{};
+
+// Button event callback functions
+static void button_single_click_cb(void *arg, void *usr_data) {
+    gctx.logger_control.active = !gctx.logger_control.active;
+    
+    if (gctx.settings_manager->Get("wifi_stop_act") > 0.5) {
+        if (gctx.logger_control.active) {
+            wifi_stop();
+        } else {
+            wifi_start();
+        }
+    }
+}
+
+static void button_long_press_cb(void *arg, void *usr_data) {
+    // 2+ second long press - advance file epoch
+    gctx.settings_manager->Set(
+        "file_epoch", ((int)gctx.settings_manager->Get("file_epoch") + 1) % 676);
+}
 
 void led_task(void* params) {
     led_gpio = static_cast<gpio_num_t>(gctx.settings_manager->Get("led_pin"));
@@ -142,70 +164,43 @@ void button_task(void* params) {
         return;
     }
 
-    gpio_set_direction(btn_gpio, GPIO_MODE_INPUT);
-#if CONFIG_IDF_TARGET_ESP32C3
-    if (btn_gpio != 19 && btn_gpio != 18) {
-        gpio_set_pull_mode(btn_gpio, GPIO_PULLUP_ONLY);
+    // Configure button using espressif/button component
+    button_config_t btn_cfg = {
+        .long_press_time = 3000,    // 3 seconds for long press
+        .short_press_time = 50,     // 50ms for short press
+    };
+    
+    button_gpio_config_t gpio_cfg = {
+        .gpio_num = btn_gpio,
+        .active_level = 0,          // Active low (button pressed = GPIO low)
+        .enable_power_save = false, // Disable power save for this application
+        .disable_pull = false,      // Enable internal pull-up
+    };
+
+    button_handle_t btn_handle;
+    esp_err_t ret = iot_button_new_gpio_device(&btn_cfg, &gpio_cfg, &btn_handle);
+    if (ret != ESP_OK) {
+        ESP_LOGE("button", "Failed to create button device: %s", esp_err_to_name(ret));
+        vTaskDelete(nullptr);
+        return;
     }
-#elif CONFIG_IDF_TARGET_ESP32
-    gpio_set_pull_mode(btn_gpio, GPIO_PULLUP_ONLY);
-#elif CONFIG_IDF_TARGET_ESP32S3
-    if (btn_gpio != 19 && btn_gpio != 20) {
-        gpio_set_pull_mode(btn_gpio, GPIO_PULLUP_ONLY);
+
+    // Register callbacks for different button events
+    ret = iot_button_register_cb(btn_handle, BUTTON_SINGLE_CLICK, NULL, button_single_click_cb, NULL);
+    if (ret != ESP_OK) {
+        ESP_LOGE("button", "Failed to register single click callback: %s", esp_err_to_name(ret));
     }
-#endif
 
-    static constexpr int kDebounceThreshold = 6;
-    int debounce_counter = 0;
+    ret = iot_button_register_cb(btn_handle, BUTTON_LONG_PRESS_START, NULL, button_long_press_cb, NULL);
+    if (ret != ESP_OK) {
+        ESP_LOGE("button", "Failed to register long press callback: %s", esp_err_to_name(ret));
+    }
 
-    bool cur_state = false;
-    bool prev_state = false;
-
+    ESP_LOGI("button", "Button task initialized on GPIO %d", btn_gpio);
+    
+    // The button component handles all the button logic internally
+    // This task can now be minimal - just keep the task alive
     while (true) {
-        if (!gpio_get_level(btn_gpio)) {
-            if (debounce_counter == 1) {
-                cur_state = true;
-                debounce_counter = 0;
-            } else if (debounce_counter > 0) {
-                debounce_counter--;
-            } else {
-                debounce_counter = kDebounceThreshold;
-            }
-        } else {
-            cur_state = false;
-            debounce_counter = 0;
-        }
-
-        if (cur_state != prev_state && cur_state) {
-            int cnt = 0;
-            while (!gpio_get_level(btn_gpio)) {
-                ++cnt;
-                vTaskDelay(10 / portTICK_PERIOD_MS);
-            }
-
-            if (cnt > 4000) { // 40 seconds
-                cur_state = prev_state;
-                gctx.settings_manager->Reset();
-            } else if (cnt > 200) { // 2 seconds
-                cur_state = prev_state;
-                gctx.settings_manager->Set(
-                    "file_epoch", ((int)gctx.settings_manager->Get("file_epoch") + 1) % 676);
-            } else {
-                gctx.logger_control.active = !gctx.logger_control.active;
-            }
-
-            vTaskDelay(200 / portTICK_PERIOD_MS);
-
-            if (gctx.settings_manager->Get("wifi_stop_act") > 0.5) {
-                if (gctx.logger_control.active) {
-                    wifi_stop();
-                } else {
-                    wifi_start();
-                }
-            }
-        }
-
-        prev_state = cur_state;
-        vTaskDelay(10 / portTICK_PERIOD_MS);
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
